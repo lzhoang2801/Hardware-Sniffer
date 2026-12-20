@@ -631,8 +631,7 @@ class WindowsHardwareInfo:
                 continue
                             
             device_info = self.parse_device_path(pnp_device_id)
-            if device_info.get("Bus Type") in ("ROOT", "USB"):
-                biometric_info[self.utils.get_unique_key(device_name, biometric_info)] = device_info
+            biometric_info[self.utils.get_unique_key(device_name, biometric_info)] = device_info
 
         return biometric_info
         
