@@ -5,13 +5,21 @@ from .. import cpuid
 from .. import device_locator
 from .. import gpu_identifier
 from .. import utils
+import platform
+import struct
 import time
-import re
 import wmi
 import winreg
 import subprocess
 
 c = wmi.WMI()
+
+CM_RESOURCE_LIST_HEADER = struct.Struct("<I12xI")
+CM_RESOURCE_TYPE_MEMORY = 3
+CM_RESOURCE_TYPE_MEMORY_LARGE = 7
+CM_RESOURCE_MEMORY_WINDOW_DECODE = 0x40
+CM_RESOURCE_MEMORY_BAR = 0x80
+LARGE_MEMORY_SHIFTS = {0x200: 8, 0x400: 16, 0x800: 32}
 
 class WindowsHardwareInfo:
     def __init__(self, rich_format=True):
@@ -259,48 +267,42 @@ class WindowsHardwareInfo:
             "SIMD Features": self.get_simd_features()
         }
        
+    def get_largest_memory_bar(self, pnp_device_id):
+        path = rf"SYSTEM\CurrentControlSet\Enum\{pnp_device_id}\Control"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_QUERY_VALUE) as key:
+                data, value_type = winreg.QueryValueEx(key, "AllocConfig")
+        except OSError:
+            return None
+
+        if value_type != winreg.REG_RESOURCE_LIST or not data or len(data) < CM_RESOURCE_LIST_HEADER.size:
+            return None
+        
+        full_count, count = CM_RESOURCE_LIST_HEADER.unpack_from(data)
+        stride = 20 if platform.machine().endswith("64") else 16
+        end = CM_RESOURCE_LIST_HEADER.size + count * stride
+        if full_count != 1 or end > len(data):
+            return None
+
+        largest = 0
+        for offset in range(CM_RESOURCE_LIST_HEADER.size, end, stride):
+            kind, flags, length = struct.unpack_from("<BxH8xI", data, offset)
+            if kind not in (CM_RESOURCE_TYPE_MEMORY, CM_RESOURCE_TYPE_MEMORY_LARGE):
+                continue
+            if not (flags & CM_RESOURCE_MEMORY_BAR) or flags & CM_RESOURCE_MEMORY_WINDOW_DECODE:
+                continue
+            if kind == CM_RESOURCE_TYPE_MEMORY_LARGE:
+                shift = LARGE_MEMORY_SHIFTS.get(flags & 0xE00)
+                if shift is None:
+                    return None
+                length <<= shift
+            if not length:
+                return None
+            largest = max(largest, length)
+        return largest or None
+
     def gpu(self):
         gpu_info = {}
-
-        registry_path = r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
-        resize_bar_status = {}
-
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, registry_path) as base_key:
-                index = 0
-                
-                while True:
-                    try:
-                        subkey_name = winreg.EnumKey(base_key, index)
-                        index += 1
-                        subkey_path = f"{registry_path}\\{subkey_name}"
-
-                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey_path) as gpu_key:
-                            is_resize_bar_enabled = False
-                            value_index = 0
-
-                            while True:
-                                try:
-                                    reg_key, value, reg_type = winreg.EnumValue(gpu_key, value_index)
-                                    value_index += 1
-
-                                    if reg_key == "KMD_RebarControlMode" and value == 1:
-                                        is_resize_bar_enabled = True
-                                    elif reg_key == "MatchingDeviceId":
-                                        pnp_device_id = value.upper()
-                                except OSError:
-                                    break
-                            
-                            if resize_bar_status.get(pnp_device_id, False) == True:
-                                continue
-                            
-                            resize_bar_status[pnp_device_id] = is_resize_bar_enabled
-                    except OSError:
-                        break
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            pass
 
         for device in self.devices_by_class.get("Display"):
             device_name = getattr(device, "Name", None) or "Unknown"
@@ -322,16 +324,9 @@ class WindowsHardwareInfo:
             
             device_info.update(self.get_device_location_paths(device))
 
-            def extract_key_parts(device_id):
-                match = re.search(r"VEN_(\w+)&DEV_(\w+)", device_id)
-                return match.groups() if match else None
-            
-            for gpu_id, resize_bar_enabled in resize_bar_status.items():
-                gpu_parts = extract_key_parts(gpu_id)
-                pnp_parts = extract_key_parts(pnp_device_id)
-
-                if gpu_parts and pnp_parts and gpu_parts == pnp_parts:
-                    device_info["Resizable BAR"] = "Enabled" if resize_bar_enabled else "Disabled"
+            largest_bar = self.get_largest_memory_bar(pnp_device_id)
+            if largest_bar is not None:
+                device_info["Resizable BAR"] = "Enabled" if largest_bar >= 1024**3 else "Disabled"
 
             gpu_info[self.utils.get_unique_key(device_name, gpu_info)] = device_info
 
