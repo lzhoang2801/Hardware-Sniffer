@@ -100,10 +100,16 @@ class LinuxDeviceLocator:
                 pci_segments = []
                 path_parts = real_path.split("/")
                 
-                domain = None
-                for part in path_parts:
+                root_uid = None
+                for i, part in enumerate(path_parts):
                     if part.startswith("pci") and ":" in part:
-                        domain = int(part[3:].split(":")[0], 16)
+                        uid_path = os.path.join("/", *path_parts[:i + 1], "firmware_node", "uid")
+                        try:
+                            uid = self.utils.read_file(uid_path)
+                            if uid is not None:
+                                root_uid = int(uid.strip(), 0)
+                        except (OSError, ValueError, TypeError):
+                            pass
                     elif ":" in part and "." in part:
                         segments = part.replace(":", ".").split(".")
                         if len(segments) >= 4:
@@ -111,8 +117,8 @@ class LinuxDeviceLocator:
                             function = int(segments[3], 16)
                             pci_segments.append("Pci(0x{:x},0x{:x})".format(device, function))
                 
-                if domain is not None and pci_segments:
-                    pci_path = "PciRoot(0x{:x})/{}".format(domain, "/".join(pci_segments))
+                if root_uid is not None and pci_segments:
+                    pci_path = "PciRoot(0x{:x})/{}".format(root_uid, "/".join(pci_segments))
 
         if pci_path:
             device_location_paths["PCI Path"] = pci_path

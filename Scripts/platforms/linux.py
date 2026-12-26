@@ -6,6 +6,8 @@ from .. import run
 from .. import utils
 import time
 import os
+import shutil
+import glob
 
 PCI_DEVICES_PATH = "/sys/bus/pci/devices"
 USB_DEVICES_PATH = "/sys/bus/usb/devices"
@@ -120,8 +122,6 @@ class LinuxHardwareInfo:
 
             device_name, device_class = self.get_pci_device_name_and_class(device_slot_name)
 
-            if device_class in ("Network controller", "Display controller", "VGA compatible controller", "3D controller"):
-                continue
 
             vendor_id = device_id = subsystem_vendor_id = subsystem_device_id = None
 
@@ -160,11 +160,11 @@ class LinuxHardwareInfo:
         return pci_devices_data
           
     def motherboard(self):
-        manufacturer = self.format_value(self.utils.read_file("/sys/class/dmi/id/sys_vendor") or "").split(" ")[0]
-        model = self.format_value(self.utils.read_file("/sys/class/dmi/id/product_name") or "")
+        manufacturer = (self.format_value(self.utils.read_file("/sys/class/dmi/id/sys_vendor") or "") or "").split(" ")[0]
+        model = (self.format_value(self.utils.read_file("/sys/class/dmi/id/product_name") or "") or "")
 
-        board_manufacturer = self.format_value(self.utils.read_file("/sys/class/dmi/id/board_vendor") or "").split(" ")[0]
-        board_model = self.format_value(self.utils.read_file("/sys/class/dmi/id/board_name") or "")
+        board_manufacturer = (self.format_value(self.utils.read_file("/sys/class/dmi/id/board_vendor") or "") or "").split(" ")[0]
+        board_model = (self.format_value(self.utils.read_file("/sys/class/dmi/id/board_name") or "") or "")
 
         for prefix in ("unknown", "manufacturer", "o.e.m.", "product"):
             if prefix in board_manufacturer.lower():
@@ -204,12 +204,12 @@ class LinuxHardwareInfo:
         try:
             system_platform = int(self.utils.read_file("/sys/class/dmi/id/chassis_type"))
 
-            if system_platform in (2, 8, 9, 10):
+            if system_platform in (8, 9, 10, 14, 30, 31, 32):
                 system_platform = "Laptop"
             else:
                 system_platform = "Desktop"
         except:
-            system_platform = "Unspecified"
+            system_platform = "Unknown"
                 
         return {
             "Name": system_name,
@@ -228,28 +228,15 @@ class LinuxHardwareInfo:
         else:
             bios_info["Firmware Type"] = "BIOS"
 
-        bios_info["Secure Boot"] = "Enabled" if self.format_value(self.utils.read_file("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c") or "0", "int") else "Disabled"
-        bios_info["Above 4G Decoding"] = "Disabled"
-
-        for class_name in self.devices_by_class:
-            for device in self.devices_by_class[class_name]:
-                if device.get("Device Path"):
-                    device_dir = os.path.join(PCI_DEVICES_PATH, device.get("Device Path"))
-
-                    if os.path.exists(device_dir):
-                        for resource_path, _ in self.utils.find_matching_paths(device_dir, name_filter="resource", type_filter="file"):
-                            try:
-                                resource = self.utils.read_file(os.path.join(device_dir, resource_path))
-
-                                for line in resource.splitlines():
-                                    line = line.strip()
-
-                                    start_address, end_address, flags = line.split()[0:3]
-
-                                    if int(end_address, 16) >= 2**32:
-                                        bios_info["Above 4G Decoding"] = "Enabled"
-                            except:
-                                continue
+        bios_info["Secure Boot"] = "Unknown"
+        if bios_info["Firmware Type"] == "UEFI":
+            try:
+                with open("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", "rb") as f:
+                    value = f.read()
+                if len(value) >= 5 and value[4] in (0, 1):
+                    bios_info["Secure Boot"] = "Enabled" if value[4] else "Disabled"
+            except OSError:
+                pass
 
         return bios_info
     
@@ -258,7 +245,7 @@ class LinuxHardwareInfo:
         simd_feature_support = []
 
         for feature in simd_features_required:
-            if feature.lower().replace(".", "_") in flags:
+            if ("pni" if feature == "SSE3" else feature.lower().replace(".", "_")) in flags.split():
                 simd_feature_support.append(feature)
 
         return ", ".join(simd_feature_support) if simd_feature_support else "SIMD Capabilities Unknown"
@@ -274,6 +261,8 @@ class LinuxHardwareInfo:
         cpu_family = model = stepping = None
         number_of_cores = 0
         flags = None
+        physical_ids = set()
+        core_ids = set()
         cpu_count = -1
 
         for cpu_core in cpu_cores:
@@ -294,8 +283,12 @@ class LinuxHardwareInfo:
                         elif "flags" in line:
                             flags = line.split(":")[-1].strip()
                     
-                    if "physical id" in line:
-                        cpu_count = int(line.split(":")[-1].strip())
+                    if line.startswith("physical id"):
+                        physical_ids.add(line.split(":", 1)[1].strip())
+                fields = dict(line.split(":", 1) for line in cpu_core.splitlines() if ":" in line)
+                fields = {k.strip(): v.strip() for k, v in fields.items()}
+                if "physical id" in fields and "core id" in fields:
+                    core_ids.add((fields["physical id"], fields["core id"]))
 
         if all((cpu_brand, cpu_family, model, cpu_model, stepping, flags)):
             cpu_description = "Family {} Model {} Stepping {}".format(cpu_family, model, stepping)
@@ -309,8 +302,8 @@ class LinuxHardwareInfo:
                 "Manufacturer": cpu_brand,
                 "Processor Name": cpu_model,
                 "Codename": self.lookup_codename(cpu_model, cpu_description),
-                "Core Count": str(number_of_cores).zfill(2),
-                "CPU Count": str(int(cpu_count) + 1).zfill(2),
+                "Core Count": str(len(core_ids) or number_of_cores).zfill(2),
+                "CPU Count": str(len(physical_ids) or 1).zfill(2),
                 "SIMD Features": self.get_simd_features(flags)
             }
        
@@ -320,10 +313,10 @@ class LinuxHardwareInfo:
         DRM_DEVICES_PATH = "/sys/class/drm"
 
         if not os.path.exists(DRM_DEVICES_PATH):
-            return gpu_info
+            graphics_devices = []
+        else:
+            graphics_devices = self.utils.find_matching_paths(DRM_DEVICES_PATH, name_filter="card", type_filter="dir")
         
-        graphics_devices = self.utils.find_matching_paths(DRM_DEVICES_PATH, name_filter="card", type_filter="dir")
-
         for graphics_device, _ in graphics_devices:
             if "-" in graphics_device:
                 continue
@@ -376,30 +369,20 @@ class LinuxHardwareInfo:
             device_dir = os.path.join(device_dir, "device")
             device_info.update(self.get_device_location_paths(device_dir))
 
-            device_info["Resizable BAR"] = "Disabled"
-
-            if os.path.exists(device_dir):
-                for resource_path, _ in self.utils.find_matching_paths(device_dir, name_filter="resource", type_filter="file"):
-                    try:
-                        resource = self.utils.read_file(os.path.join(device_dir, resource_path))
-                        parts = resource.split()
-
-                        for index in range(0, len(parts), 3):
-                            start_address, end_address, flags = parts[index:index + 3]
-
-                            start_address = int(start_address, 16)
-                            end_address = int(end_address, 16)
-                            memory_size = end_address - start_address + 1
-
-                            if memory_size >= 2**32:
-                                device_info["Resizable BAR"] = "Enabled"
-                    except:
-                        continue
-
             device_info["Device Path"] = device_dir
 
             gpu_info[self.utils.get_unique_key(device_name, gpu_info)] = device_info
 
+        # PCI enumeration also finds adapters when no DRM driver is loaded.
+        known = {os.path.realpath(v["Device Path"]) for v in gpu_info.values() if v.get("Device Path")}
+        for cls in ("VGA compatible controller", "Display controller", "3D controller"):
+            for device in self.devices_by_class.get(cls, []):
+                hardware_id = device["Device ID"]
+                if os.path.realpath(os.path.join(PCI_DEVICES_PATH, device["Device Path"])) in known:
+                    continue
+                info = self.classify_gpu(hardware_id)
+                info.update({k: device[k] for k in ("Subsystem ID", "PCI Path", "ACPI Path") if k in device})
+                gpu_info[self.utils.get_unique_key(device["Name"], gpu_info)] = info
         return dict(sorted(gpu_info.items(), key=lambda item: item[1].get("Device Type", "")))
     
     def decode_manufacturer_id(self, manufacturer_bytes):
@@ -484,14 +467,28 @@ class LinuxHardwareInfo:
 
         return edid_data
                         
+    @staticmethod
+    def connector_type(name):
+        """Translate Linux DRM connector names to the report vocabulary."""
+        parts = name.split("-")
+        if len(parts) < 3:
+            return "Uninitialized"
+        connector = "-".join(parts[1:-1])
+        if connector in ("HDMI-A", "HDMI-B"):
+            return "HDMI"
+        if connector in ("DVI-A", "DVI-D", "DVI-I"):
+            return "DVI"
+        if connector in ("VGA", "HDMI", "DVI", "LVDS", "DP", "eDP", "Internal", "Virtual"):
+            return connector
+        return "Uninitialized"
+
     def monitor(self):
         monitor_info = {}
 
         for gpu_name, gpu_info in self.result.get("GPU", {}).items():
-            gpu_dir = gpu_info.get("Device Path")
-            del gpu_info["Device Path"]
+            gpu_dir = gpu_info.pop("Device Path", None)
 
-            if os.path.exists(gpu_dir):
+            if gpu_dir and os.path.exists(gpu_dir):
                 for edid_path, _ in self.utils.find_matching_paths(gpu_dir, name_filter="edid", type_filter="file"):
                     monitor_name = "Unknown"
 
@@ -530,7 +527,7 @@ class LinuxHardwareInfo:
                     max_resolution = "{}x{}".format(max_h_active, max_v_active)
 
                     try:
-                        connector_type = "-".join(os.path.basename(os.path.dirname(edid_path)).split("-")[1:-1])
+                        connector_type = self.connector_type(os.path.basename(os.path.dirname(edid_path)))
                     except:
                         connector_type = "Uninitialized"
 
@@ -544,13 +541,11 @@ class LinuxHardwareInfo:
                     
     def network(self):
         network_info = {}
+        known = set()
 
         NET_DEVICES_PATH = "/sys/class/net"
 
-        if not os.path.exists(NET_DEVICES_PATH):
-            return network_info
-        
-        for device in os.listdir(NET_DEVICES_PATH):
+        for device in os.listdir(NET_DEVICES_PATH) if os.path.exists(NET_DEVICES_PATH) else []:
             device_dir = os.path.join(NET_DEVICES_PATH, device)
             uevent = self.format_value(self.utils.read_file(os.path.join(device_dir, "device", "uevent")) or "\n")
 
@@ -590,10 +585,18 @@ class LinuxHardwareInfo:
             if all((subsystem_vendor_id, subsystem_device_id)):
                 device_info["Subsystem ID"] = "{}{}".format(subsystem_device_id, subsystem_vendor_id).upper()
 
-            device_info.update(self.get_device_location_paths(device_dir))
+            device_info.update(self.get_device_location_paths(os.path.join(device_dir, "device")))
 
             network_info[self.utils.get_unique_key(device_name, network_info)] = device_info
+            if device_slot_name:
+                known.add(device_slot_name)
 
+        for cls in ("Network controller", "Ethernet controller"):
+            for device in self.devices_by_class.get(cls, []):
+                if device.get("Device Path") in known:
+                    continue
+                info = {k: device[k] for k in ("Bus Type", "Device ID", "Subsystem ID", "PCI Path", "ACPI Path") if k in device}
+                network_info[self.utils.get_unique_key(device["Name"], network_info)] = info
         return network_info
     
     def sound(self):
@@ -635,7 +638,7 @@ class LinuxHardwareInfo:
                 
                 for sound_device_dir, _ in sound_device_dirs:
                     codec_name = "Unknown"
-                    codec_id = subsystem_id = bus_type = None
+                    codec_id = subsystem_id = bus_type = codec_vendor = None
 
                     for property_name in os.listdir(os.path.join(device_link, sound_device_dir)):
                         codec_property_path = os.path.join(device_link, sound_device_dir, property_name)
@@ -785,42 +788,6 @@ class LinuxHardwareInfo:
 
                 sound_info[self.utils.get_unique_key(device_name, sound_info)] = sound_device_info
         
-        BLUETOOTH_DEVICE_PATH = "/sys/class/bluetooth"
-
-        if os.path.exists(BLUETOOTH_DEVICE_PATH):
-            for device in os.listdir(BLUETOOTH_DEVICE_PATH):
-                device_dir = os.path.join(BLUETOOTH_DEVICE_PATH, device)
-                uevent = self.format_value(self.utils.read_file(os.path.join(device_dir, "device", "uevent")) or "\n")
-
-                if not uevent:
-                    continue
-
-                vendor_id = product_id = class_id = bus_type = None
-
-                for line in uevent.splitlines():
-                    lower_line = line.lower()
-
-                    if "product" in lower_line:
-                        vendor_id, product_id, class_id = line.split("=")[-1].split("/")
-
-                        vendor_id = vendor_id.zfill(4)
-                        product_id = product_id.zfill(4)
-                        class_id = class_id.zfill(4)
-                    elif "modalias" in lower_line:
-                        bus_type = line.split("=")[-1].split(":")[0].upper()
-
-                if not all((vendor_id, product_id)):
-                    continue
-
-                device_name, device_class = self.get_usb_device_name_and_class(vendor_id, product_id)
-
-                sound_device_info = {
-                    "Bus Type": bus_type,
-                    "Device ID": "{}-{}".format(vendor_id, product_id).upper()
-                }
-
-                sound_info[self.utils.get_unique_key(device_name, sound_info)] = sound_device_info
-
         return sound_info
 
     def usb_controllers(self):
@@ -1313,6 +1280,9 @@ class LinuxHardwareInfo:
         return system_device_info
 
     def hardware_collector(self):
+        missing = [cmd for cmd in ("lspci", "lsusb") if not shutil.which(cmd)]
+        if missing:
+            raise RuntimeError("Missing required tools: {} (Alpine: apk add pciutils usbutils)".format(", ".join(missing)))
         self.utils.head("Hardware Information Collection")
         print("")
         print("Please wait while we gather your hardware details")
@@ -1343,7 +1313,7 @@ class LinuxHardwareInfo:
             value = function()
             if not attribute:
                 continue
-            if value:
+            if value is not None and (value or attribute in ("GPU", "Network", "USB Controllers", "Input", "Storage Controllers")):
                 self.result[attribute] = value
             else:
                 print("    - No {} found.".format(attribute.lower()))

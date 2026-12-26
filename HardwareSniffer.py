@@ -10,7 +10,6 @@ import tempfile
 import shutil
 import traceback
 import sys
-import getpass
 
 os_name = platform.system()
 
@@ -146,6 +145,7 @@ class HardwareSniffer:
         except Exception as e:
             print(f"Error exporting report: {e}", file=sys.stderr)
             traceback.print_exc()
+            raise
 
         print("")
 
@@ -194,59 +194,57 @@ class HardwareSniffer:
             acpidump_path = self.check_acpidump()
 
         acpi_dir = os.path.join(self.result_dir, "ACPI")
-        self.u.create_folder(acpi_dir, remove_content=True)
-
+        self.u.create_folder(self.result_dir)
         self.u.head("Dumping ACPI Tables")
-        print("")
-        print("Dumping tables to {}...".format(acpi_dir))
-        
-        if os_name == "Windows":
-            cwd = os.getcwd()
-            os.chdir(acpi_dir)
-            out = self.run({
-                "args":[acpidump_path, "-b"]
-            })
-            os.chdir(cwd)
-            if out[2] != 0:
-                print(" - {}".format(out[1]))
-                return
-            print("Updating names...")
+        print("\nDumping tables to {}...".format(acpi_dir))
 
-            table_paths = self.u.find_matching_paths(acpi_dir, extension_filter=".dat")
-            for path, type in table_paths:
-                try:
-                    os.rename(os.path.join(acpi_dir, path), os.path.join(acpi_dir, path[:-4] + ".aml"))
-                except Exception as e:
-                    print(" - {} -> {} failed: {}".format(os.path.basename(path), os.path.basename(path)[:-4] + ".aml", e))
+        if os_name == "Windows":
+            self.u.create_folder(acpi_dir, remove_content=True)
+            cwd = os.getcwd()
+            try:
+                os.chdir(acpi_dir)
+                out = self.run({"args": [acpidump_path, "-b"]})
+            finally:
+                os.chdir(cwd)
+            if out[2] != 0:
+                raise RuntimeError("acpidump failed: {}".format(out[1]))
+            for path, _ in self.u.find_matching_paths(acpi_dir, extension_filter=".dat"):
+                os.rename(os.path.join(acpi_dir, path), os.path.join(acpi_dir, path[:-4] + ".aml"))
         elif os_name == "Linux":
             table_dir = "/sys/firmware/acpi/tables"
             if not os.path.isdir(table_dir):
-                print("Could not locate {}!".format(table_dir))
-                return
-            
-            tables = self.u.find_matching_paths(table_dir, type_filter="file")
-            if not tables:
-                print(" - No tables found!")
-                print("")
-                return
-            
-            for table_path, type in tables:
-                destination_path = os.path.join(acpi_dir, table_path.upper() + ".aml")
-                self.u.create_folder(os.path.dirname(destination_path))
-
-                out = self.run({
-                    "args": ["sudo", "cp", os.path.join(table_dir, table_path), destination_path]
-                })
-                if out[2] != 0:
-                    print(" - {}".format(out[1]))
-                    return
-                
-                out = self.run({
-                    "args": ["sudo", "chown", getpass.getuser(), destination_path]
-                })
-                if out[2] != 0:
-                    print(" - {}".format(out[1]))
-                    return
+                raise RuntimeError("ACPI tables unavailable: {}".format(table_dir))
+            # Stage first so a failed read never replaces an earlier usable dump.
+            stage = tempfile.mkdtemp(prefix=".acpi-", dir=self.result_dir)
+            try:
+                copied = []
+                for name in sorted(os.listdir(table_dir)):
+                    source = os.path.join(table_dir, name)
+                    if not os.path.isfile(source):
+                        continue
+                    with open(source, "rb") as f:
+                        data = f.read()
+                    if not data:
+                        raise RuntimeError("Empty ACPI table: {}".format(source))
+                    with open(os.path.join(stage, name.upper() + ".aml"), "wb") as f:
+                        f.write(data)
+                    copied.append(data[:4])
+                if b"DSDT" not in copied or "DSDT.aml" not in os.listdir(stage):
+                    raise RuntimeError("No DSDT found in {}".format(table_dir))
+                dsdt_name = next(name for name in os.listdir(stage)
+                                 if name.upper() == "DSDT.AML")
+                with open(os.path.join(stage, dsdt_name), "rb") as f:
+                    dsdt = f.read()
+                if len(dsdt) < 36 or int.from_bytes(dsdt[4:8], "little") != len(dsdt):
+                    raise RuntimeError("Invalid DSDT header or length")
+                if os.path.exists(acpi_dir):
+                    shutil.rmtree(acpi_dir)
+                os.rename(stage, acpi_dir)
+            finally:
+                if os.path.exists(stage):
+                    shutil.rmtree(stage)
+        else:
+            raise RuntimeError("Unsupported operating system: {}".format(os_name))
 
         print("")
         print("ACPI tables dumped successfully.")

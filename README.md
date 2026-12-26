@@ -102,3 +102,17 @@ Distributed under the BSD 3-Clause License. See `LICENSE` for more information.
 ## 🌟 **Star History**
 
 [![Star History Chart](https://star-history.dera.page/svg?repos=lzhoang2801/Hardware-Sniffer&type=Date)](https://star-history.dera.page/#lzhoang2801/Hardware-Sniffer&Date)
+
+
+### Alpine Linux collection
+
+Boot the target computer directly in UEFI mode using Alpine Linux, with sysfs mounted. Install `python3`, `pciutils` and `usbutils` from the repositories configured for that Alpine release. No Windows `wmi` package or `sudo` command is required. Run the collector as root so firmware tables and device attributes can be read:
+
+```sh
+apk add python3 pciutils usbutils
+python3 Hardware-Sniffer-CLI.py --export --output-dir /path/to/writable/SysReport
+```
+
+Transfer `SysReport/Report.json` and the complete `SysReport/ACPI/` directory together. In OpCore-Simplify, select the JSON report and then select the ACPI directory. For the bootable Alpine USB workflow, use the matching [OpCore-Simplify changes](https://github.com/lzhoang2801/OpCore-Simplify/pull/772), which integrate report selection and accept unknown Secure Boot and chassis type. Exit status 3 indicates a collection failure, 4 a report write failure, and 5 an ACPI dump failure. A missing or invalid DSDT fails the dump; an earlier ACPI directory is retained if staging fails.
+
+The collector does not assume that an unreadable Secure Boot variable is disabled. A missing ACPI PCI root UID causes the PCI path to be omitted, not guessed. GPU and network PCI enumeration also works without loaded display or network drivers, but monitor, audio, Bluetooth and other details may depend on kernel drivers. Missing devices or paths can affect EFI generation; inspect the result on the target machine. Boot media, BIOS settings, kernel configuration and dynamic ACPI tables may affect the captured data. The standard Linux sysfs dump copies tables from the top-level table directory. A virtual machine or container describes its own environment and is not a substitute for a bare-metal dump.
